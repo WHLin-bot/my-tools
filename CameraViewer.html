@@ -1,0 +1,862 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>USB 鏡頭檢視與標記 CameraViewer</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Microsoft JhengHei UI", "Segoe UI", sans-serif; }
+  body { background-color: #1e1e1e; color: #f0f0f0; display: flex; flex-direction: column; height: 100vh; overflow: hidden; user-select: none; }
+  
+  .toolbar { background-color: #2b2b2b; padding: 6px 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; border-bottom: 1px solid #3c3c3c; }
+  .toolbar label { color: #c8c8c8; font-size: 13px; margin-left: 4px; }
+  .divider { width: 1px; height: 20px; background: #555; margin: 0 4px; }
+  
+  select, button { background-color: #3c3c3c; color: #f0f0f0; border: 1px solid #555; padding: 4px 10px; font-size: 13px; border-radius: 3px; cursor: pointer; outline: none; }
+  select:hover, button:hover { background-color: #505050; }
+  button:active { background-color: #606060; }
+  button.active-tool { background-color: #007acc; border-color: #3399ff; color: #fff; font-weight: bold; }
+  button.active-toggle { background-color: #2e7d32; border-color: #4caf50; color: #fff; font-weight: bold; }
+  button.active-freeze { background-color: #b58900; border-color: #d4a000; color: #fff; }
+  button.active-rec { background-color: #a33333; border-color: #c94040; color: #fff; animation: pulse 1.5s infinite; }
+
+  .zoom-btn { padding: 4px 8px; font-weight: bold; }
+  #btnZoomReset { min-width: 54px; font-family: Consolas, monospace; text-align: center; }
+
+  .color-dot { width: 20px; height: 20px; border-radius: 50%; border: 2px solid #555; cursor: pointer; padding: 0; }
+  .color-dot.active-color { border-color: #fff; transform: scale(1.15); box-shadow: 0 0 4px #fff; }
+  
+  @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.75; } 100% { opacity: 1; } }
+
+  .viewport { flex: 1; position: relative; display: flex; justify-content: center; align-items: center; background-color: #1e1e1e; overflow: hidden; }
+  .stage { position: relative; display: none; justify-content: center; align-items: center; max-width: 100%; max-height: 100%; transform-origin: center center; }
+  .stage.pannable { cursor: grab; }
+  .stage.panning { cursor: grabbing; }
+
+  video, #freezeCanvas { max-width: 100%; max-height: calc(100vh - 115px); display: block; transition: transform 0.15s ease; }
+  #freezeCanvas { display: none; }
+  #drawCanvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+  #drawCanvas.drawing-mode { pointer-events: auto; cursor: crosshair; }
+
+  .placeholder { text-align: center; color: #8a8a8a; font-size: 15px; line-height: 1.8; }
+  .flash { position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none; transition: opacity 0.1s; z-index: 10; }
+
+  .statusbar { background-color: #007acc; color: #fff; padding: 4px 12px; font-size: 12px; display: flex; justify-content: space-between; align-items: center; }
+  .status-right { font-family: Consolas, monospace; display: flex; gap: 16px; }
+  .pip-box { position: absolute; right: 16px; bottom: 16px; width: 200px; border: 2px solid #007acc; border-radius: 4px; background: #000; box-shadow: 0 4px 12px rgba(0,0,0,0.7); display: none; z-index: 5; cursor: pointer; overflow: hidden; }
+  .pip-box canvas { width: 100%; height: auto; display: block; }
+  .pip-label { position: absolute; top: 3px; left: 5px; background: rgba(0,0,0,0.65); color: #fff; font-size: 10px; padding: 1px 5px; border-radius: 2px; pointer-events: none; font-family: Consolas, monospace; }
+</style>
+</head>
+<body>
+
+  <!-- 第一列：鏡頭與控制 -->
+  <div class="toolbar">
+    <label for="selDev">裝置</label>
+    <select id="selDev" style="min-width: 170px;"></select>
+    <button id="btnDetect">重選 / 偵測</button>
+
+    <label for="selRes">解析度</label>
+    <select id="selRes" style="min-width: 135px;">
+      <option value="max">自動最高解析度</option>
+      <option value="3840x2160">3840 x 2160 (4K)</option>
+      <option value="2592x1944">2592 x 1944 (5MP)</option>
+      <option value="2560x1440">2560 x 1440 (2K)</option>
+      <option value="1920x1080">1920 x 1080 (FHD)</option>
+      <option value="1600x1200">1600 x 1200</option>
+      <option value="1280x720">1280 x 720 (HD)</option>
+      <option value="800x600">800 x 600</option>
+      <option value="640x480">640 x 480 (VGA)</option>
+    </select>
+
+    <div class="divider"></div>
+    <button id="btnStart">開始預覽</button>
+    <button id="btnFreeze">凍結畫面</button>
+    <button id="btnSnap">拍照 (含縮放標記)</button>
+    <button id="btnRec">開始錄影</button>
+    <button id="btnFull">全螢幕</button>
+  </div>
+
+  <!-- 第二列：縮放、鏡像翻轉與標記工具列 -->
+  <div class="toolbar">
+    <label>縮放：</label>
+    <button id="btnZoomOut" class="zoom-btn" title="縮小 (-)">－</button>
+    <button id="btnZoomReset" title="點擊恢復 1.0x 原始大小 (快捷鍵 0)">1.0x</button>
+    <button id="btnZoomIn" class="zoom-btn" title="放大 (+)">＋</button>
+    <select id="selZoom" title="快速選擇放大倍率">
+      <option value="1">1.0x</option>
+      <option value="1.5">1.5x</option>
+      <option value="2">2.0x</option>
+      <option value="3">3.0x</option>
+      <option value="4">4.0x</option>
+      <option value="5">5.0x</option>
+      <option value="8">8.0x</option>
+      <option value="10">10.0x</option>
+      <option value="15">15.0x</option>
+    </select>
+
+
+    <div class="divider"></div>
+    <label>鏡像：</label>
+    <button id="btnFlipH" title="左右水平翻轉">⇄ 左右</button>
+    <button id="btnFlipV" title="上下垂直翻轉">⇅ 上下</button>
+
+    <div class="divider"></div>
+    <label>標記：</label>
+    <button class="tool-btn active-tool" data-tool="none">瀏覽</button>
+    <button class="tool-btn" data-tool="arrow">↗ 箭頭</button>
+    <button class="tool-btn" data-tool="number">① 數字</button>
+    <button class="tool-btn" data-tool="pen">✎ 畫筆</button>
+
+    <div class="divider"></div>
+    <button class="color-dot active-color" data-color="#ff3b30" style="background:#ff3b30;" title="紅色"></button>
+    <button class="color-dot" data-color="#ffcc00" style="background:#ffcc00;" title="黃色"></button>
+    <button class="color-dot" data-color="#34c759" style="background:#34c759;" title="綠色"></button>
+    <button class="color-dot" data-color="#007aff" style="background:#007aff;" title="藍色"></button>
+    <button class="color-dot" data-color="#ffffff" style="background:#ffffff;" title="白色"></button>
+
+       <select id="selSize" title="線條與字體粗細">
+          <option value="1">極細</option>
+          <option value="3">細</option>
+          <option value="5" selected>中</option>
+          <option value="9">粗</option>
+          </select>
+
+    <div class="divider"></div>
+    <button id="btnResetNum" title="下一個數字從 1 重新計算">重置數字</button>
+    <button id="btnUndo" title="復原上一步 (Ctrl+Z)">↩ 復原</button>
+    <button id="btnClear">🗑 清除</button>
+  </div>
+
+  <!-- 中央預覽與繪圖疊加區 -->
+  <div class="viewport" id="viewport">
+    <div class="placeholder" id="placeholder">
+      尚未啟動（點擊「開始預覽」並允許相機權限）<br><br>
+      滾輪 / ＋－＝縮放畫面（最高 15x）　　放大後按住拖曳＝移動視野<br>
+      空白鍵＝拍照　　S＝錄影　　P＝凍結　　F＝全螢幕　　Ctrl+Z＝復原標記
+    </div>
+    <div class="stage" id="stage">
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="freezeCanvas"></canvas>
+      <canvas id="drawCanvas"></canvas>
+    </div>
+    <!-- 高倍率防迷路小窗 (PiP) -->
+           <div class="pip-box" id="pipBox" title="點擊或拖曳小窗可直接移動放大視野">
+      <canvas id="pipCanvas"></canvas>
+      <span class="pip-label" id="pipLabel">導航小窗</span>
+           </div>
+           <div class="flash" id="flash"></div>
+  </div>
+
+  <!-- 底部狀態列 -->
+  <div class="statusbar">
+    <div id="statusMsg">就緒｜支援滾輪放大與拖曳移動，拍照與錄影皆會自動套用目前縮放與標記</div>
+    <div class="status-right">
+      <span id="statusZoom">1.0x</span>
+      <span id="statusFps">-- fps</span>
+      <span id="statusSize">-- x --</span>
+    </div>
+  </div>
+<script>
+  const selDev = document.getElementById('selDev');
+  const selRes = document.getElementById('selRes');
+  const btnDetect = document.getElementById('btnDetect');
+  const btnStart = document.getElementById('btnStart');
+  const btnFreeze = document.getElementById('btnFreeze');
+  const btnSnap = document.getElementById('btnSnap');
+  const btnRec = document.getElementById('btnRec');
+  const btnFull = document.getElementById('btnFull');
+  const btnFlipH = document.getElementById('btnFlipH');
+  const btnFlipV = document.getElementById('btnFlipV');
+
+  const btnZoomOut = document.getElementById('btnZoomOut');
+  const btnZoomReset = document.getElementById('btnZoomReset');
+  const btnZoomIn = document.getElementById('btnZoomIn');
+  const selZoom = document.getElementById('selZoom');
+  
+  const viewport = document.getElementById('viewport');
+  const stage = document.getElementById('stage');
+  const video = document.getElementById('video');
+  const freezeCanvas = document.getElementById('freezeCanvas');
+  const drawCanvas = document.getElementById('drawCanvas');
+  const drawCtx = drawCanvas.getContext('2d');
+  const pipBox = document.getElementById('pipBox');
+  const pipCanvas = document.getElementById('pipCanvas');
+  const pipCtx = pipCanvas.getContext('2d');
+  const pipLabel = document.getElementById('pipLabel');
+  const placeholder = document.getElementById('placeholder');
+  const statusMsg = document.getElementById('statusMsg');
+  const statusZoom = document.getElementById('statusZoom');
+  const statusFps = document.getElementById('statusFps');
+  const statusSize = document.getElementById('statusSize');
+  const flash = document.getElementById('flash');
+
+  // 縮放與平移狀態（上限 15.0x）
+  const MAX_ZOOM = 15.0;
+  let zoomLevel = 1.0;
+  let panX = 0;
+  let panY = 0;
+  let isPanning = false;
+  let panStartX = 0;
+  let panStartY = 0;
+  let isPipDragging = false;
+  let pipAnimId = null;
+
+  // 鏡像與標記狀態
+  let flipH = false;
+  let flipV = false;
+  let currentTool = 'none';
+  let currentColor = '#ff3b30';
+  let lineWidth = 5;
+  let nextNumber = 1;
+  let annotations = [];
+  let isDrawing = false;
+  let currentShape = null;
+
+  let currentStream = null;
+  let isFrozen = false;
+  let mediaRecorder = null;
+  let recordedChunks = [];
+  let fpsTimer = null;
+  let recAnimId = null;
+
+  function getStamp() {
+    const now = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    return `${now.getFullYear()}${pad(now.getMonth()+1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  }
+
+  function setStatus(msg) {
+    statusMsg.textContent = msg;
+  }
+
+  // ==================== 縮放、平移與 PiP 導航小窗引擎 ====================
+  function clampPan() {
+    if (zoomLevel <= 1.0) {
+      panX = 0;
+      panY = 0;
+      return;
+    }
+    const baseW = stage.offsetWidth;
+    const baseH = stage.offsetHeight;
+    const maxPanX = (baseW * (zoomLevel - 1)) / 2;
+    const maxPanY = (baseH * (zoomLevel - 1)) / 2;
+    panX = Math.max(-maxPanX, Math.min(maxPanX, panX));
+    panY = Math.max(-maxPanY, Math.min(maxPanY, panY));
+  }
+
+  function renderPipFrame() {
+    if (!currentStream || zoomLevel <= 3.0) {
+      pipBox.style.display = 'none';
+      pipAnimId = null;
+      return;
+    }
+
+    pipBox.style.display = 'block';
+    const vw = video.videoWidth || 1280;
+    const vh = video.videoHeight || 720;
+    const pw = 200;
+    const ph = Math.round(pw * (vh / vw));
+
+    if (pipCanvas.width !== pw || pipCanvas.height !== ph) {
+      pipCanvas.width = pw;
+      pipCanvas.height = ph;
+    }
+
+    // 1. 繪製全局縮圖（同步套用鏡像）
+    pipCtx.save();
+    pipCtx.translate(flipH ? pw : 0, flipV ? ph : 0);
+    pipCtx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
+    pipCtx.drawImage(isFrozen ? freezeCanvas : video, 0, 0, pw, ph);
+    pipCtx.restore();
+
+    // 2. 加上半透明暗色遮罩，凸顯目前觀看區域
+    pipCtx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+    pipCtx.fillRect(0, 0, pw, ph);
+
+    // 3. 計算目前視野框在小窗中的座標與大小
+    const baseW = stage.offsetWidth || 1;
+    const baseH = stage.offsetHeight || 1;
+    const viewW = Math.min(viewport.clientWidth, baseW * zoomLevel);
+    const viewH = Math.min(viewport.clientHeight, baseH * zoomLevel);
+
+    const boxW = Math.min(pw, (viewW / (baseW * zoomLevel)) * pw);
+    const boxH = Math.min(ph, (viewH / (baseH * zoomLevel)) * ph);
+
+    const centerNormX = 0.5 - (panX / (baseW * zoomLevel));
+    const centerNormY = 0.5 - (panY / (baseH * zoomLevel));
+
+    let boxX = centerNormX * pw - boxW / 2;
+    let boxY = centerNormY * ph - boxH / 2;
+    boxX = Math.max(0, Math.min(pw - boxW, boxX));
+    boxY = Math.max(0, Math.min(ph - boxH, boxY));
+
+    // 4. 清除紅框內部的暗色遮罩，讓觀看區保持清晰明亮
+    pipCtx.save();
+    pipCtx.beginPath();
+    pipCtx.rect(boxX, boxY, boxW, boxH);
+    pipCtx.clip();
+    pipCtx.translate(flipH ? pw : 0, flipV ? ph : 0);
+    pipCtx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
+    pipCtx.drawImage(isFrozen ? freezeCanvas : video, 0, 0, pw, ph);
+    pipCtx.restore();
+
+    // 5. 繪製紅色視野定位框與十字準星
+    pipCtx.strokeStyle = '#ff3b30';
+    pipCtx.lineWidth = 2;
+    pipCtx.strokeRect(boxX, boxY, boxW, boxH);
+
+    pipLabel.textContent = `導航 ${zoomLevel.toFixed(1)}x`;
+    pipAnimId = requestAnimationFrame(renderPipFrame);
+  }
+
+  function updateStageTransform() {
+    clampPan();
+    stage.style.transform = `translate(${panX}px, ${panY}px) scale(${zoomLevel})`;
+    const label = `${zoomLevel.toFixed(1)}x`;
+    btnZoomReset.textContent = label;
+    statusZoom.textContent = label;
+    btnZoomReset.classList.toggle('active-toggle', zoomLevel > 1.0);
+    stage.classList.toggle('pannable', zoomLevel > 1.0 && currentTool === 'none');
+
+    const exactOpt = [...selZoom.options].find(o => Math.abs(parseFloat(o.value) - zoomLevel) < 0.01);
+    if (exactOpt) selZoom.value = exactOpt.value;
+
+    // 超過 3.0x 時啟動 PiP 導航小窗
+    if (zoomLevel > 3.0 && currentStream) {
+      if (!pipAnimId) renderPipFrame();
+    } else {
+      pipBox.style.display = 'none';
+      if (pipAnimId) { cancelAnimationFrame(pipAnimId); pipAnimId = null; }
+    }
+  }
+
+  function setZoom(newZoom) {
+    if (!currentStream) return;
+    zoomLevel = Math.max(1.0, Math.min(MAX_ZOOM, Math.round(newZoom * 10) / 10));
+    updateStageTransform();
+  }
+
+  function resetZoom() {
+    zoomLevel = 1.0;
+    panX = 0;
+    panY = 0;
+    updateStageTransform();
+  }
+
+  // 點擊或拖曳 PiP 小窗快速定位視野
+  function jumpToPipPosition(e) {
+    const rect = pipCanvas.getBoundingClientRect();
+    const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    const baseW = stage.offsetWidth;
+    const baseH = stage.offsetHeight;
+    panX = (0.5 - normX) * baseW * zoomLevel;
+    panY = (0.5 - normY) * baseH * zoomLevel;
+    updateStageTransform();
+  }
+
+  pipBox.addEventListener('mousedown', e => {
+    e.stopPropagation();
+    if (e.button !== 0) return;
+    isPipDragging = true;
+    jumpToPipPosition(e);
+  });
+
+  // 滑鼠滾輪縮放（以游標位置為中心，3x 以上自動加大步進）
+  viewport.addEventListener('wheel', e => {
+    if (!currentStream) return;
+    e.preventDefault();
+    const rect = viewport.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const mouseOffsetX = e.clientX - cx;
+    const mouseOffsetY = e.clientY - cy;
+
+    const oldZoom = zoomLevel;
+    const delta = oldZoom >= 3.0 ? 0.5 : 0.25;
+    const step = e.deltaY < 0 ? delta : -delta;
+    const nextZoom = Math.max(1.0, Math.min(MAX_ZOOM, Math.round((oldZoom + step) * 100) / 100));
+    if (nextZoom === oldZoom) return;
+
+    const ratio = nextZoom / oldZoom;
+    panX = mouseOffsetX - (mouseOffsetX - panX) * ratio;
+    panY = mouseOffsetY - (mouseOffsetY - panY) * ratio;
+    zoomLevel = nextZoom;
+    updateStageTransform();
+  }, { passive: false });
+
+  // 放大狀態下的拖曳平移
+  stage.addEventListener('mousedown', e => {
+    if (e.button !== 0 || currentTool !== 'none' || zoomLevel <= 1.0 || !currentStream) return;
+    isPanning = true;
+    panStartX = e.clientX - panX;
+    panStartY = e.clientY - panY;
+    stage.classList.add('panning');
+  });
+
+  window.addEventListener('mousemove', e => {
+    if (isPipDragging) {
+      jumpToPipPosition(e);
+      return;
+    }
+    if (!isPanning) return;
+    panX = e.clientX - panStartX;
+    panY = e.clientY - panStartY;
+    updateStageTransform();
+  });
+
+  window.addEventListener('mouseup', () => {
+    isPipDragging = false;
+    if (!isPanning) return;
+    isPanning = false;
+    stage.classList.remove('panning');
+  });
+
+  btnZoomIn.addEventListener('click', () => setZoom(zoomLevel + (zoomLevel >= 3.0 ? 1.0 : 0.5)));
+  btnZoomOut.addEventListener('click', () => setZoom(zoomLevel - (zoomLevel > 3.0 ? 1.0 : 0.5)));
+  btnZoomReset.addEventListener('click', () => {
+    resetZoom();
+    setStatus('縮放已重置為 1.0x');
+  });
+  selZoom.addEventListener('change', e => setZoom(parseFloat(e.target.value)));
+ selZoom.addEventListener('change', e => setZoom(parseFloat(e.target.value)));
+  // ==================== 套用畫面鏡像 CSS ====================
+  function updateMirrorTransform() {
+    const sx = flipH ? -1 : 1;
+    const sy = flipV ? -1 : 1;
+    const tf = `scale(${sx}, ${sy})`;
+    video.style.transform = tf;
+    freezeCanvas.style.transform = tf;
+    btnFlipH.classList.toggle('active-toggle', flipH);
+    btnFlipV.classList.toggle('active-toggle', flipV);
+  }
+
+  // ==================== 標記繪圖引擎 ====================
+  function syncCanvasResolution() {
+    const w = video.videoWidth || 1280;
+    const h = video.videoHeight || 720;
+    if (drawCanvas.width !== w || drawCanvas.height !== h) {
+      drawCanvas.width = w;
+      drawCanvas.height = h;
+      redrawAnnotations();
+    }
+  }
+
+  function getCanvasPos(e) {
+    const rect = drawCanvas.getBoundingClientRect();
+    const scaleX = drawCanvas.width / rect.width;
+    const scaleY = drawCanvas.height / rect.height;
+    return {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY
+    };
+  }
+
+  function redrawAnnotations() {
+    drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+    const list = currentShape ? [...annotations, currentShape] : annotations;
+    const resScale = Math.max(1, drawCanvas.width / 1280);
+
+    for (const item of list) {
+      drawCtx.save();
+      drawCtx.strokeStyle = item.color;
+      drawCtx.fillStyle = item.color;
+      drawCtx.lineCap = 'round';
+      drawCtx.lineJoin = 'round';
+      const lw = item.size * resScale;
+      drawCtx.lineWidth = lw;
+
+      if (item.type === 'pen') {
+        if (item.points.length < 2) { drawCtx.restore(); continue; }
+        drawCtx.beginPath();
+        drawCtx.moveTo(item.points[0].x, item.points[0].y);
+        for (let i = 1; i < item.points.length; i++) {
+          drawCtx.lineTo(item.points[i].x, item.points[i].y);
+        }
+        drawCtx.stroke();
+      } 
+      else if (item.type === 'arrow') {
+        const { x1, y1, x2, y2 } = item;
+        const headlen = Math.max(18, lw * 4.5);
+        const angle = Math.atan2(y2 - y1, x2 - x1);
+        drawCtx.beginPath();
+        drawCtx.moveTo(x1, y1);
+        drawCtx.lineTo(x2, y2);
+        drawCtx.stroke();
+        drawCtx.beginPath();
+        drawCtx.moveTo(x2, y2);
+        drawCtx.lineTo(x2 - headlen * Math.cos(angle - Math.PI / 6), y2 - headlen * Math.sin(angle - Math.PI / 6));
+        drawCtx.lineTo(x2 - headlen * Math.cos(angle + Math.PI / 6), y2 - headlen * Math.sin(angle + Math.PI / 6));
+        drawCtx.closePath();
+        drawCtx.fill();
+      } 
+      else if (item.type === 'number') {
+        const radius = Math.max(18, lw * 3.8);
+        drawCtx.beginPath();
+        drawCtx.arc(item.x, item.y, radius, 0, Math.PI * 2);
+        drawCtx.fill();
+        drawCtx.lineWidth = Math.max(2, resScale * 2);
+        drawCtx.strokeStyle = '#ffffff';
+        drawCtx.stroke();
+
+        drawCtx.fillStyle = (item.color === '#ffcc00' || item.color === '#ffffff') ? '#000000' : '#ffffff';
+        drawCtx.font = `bold ${Math.round(radius * 1.15)}px "Segoe UI", Arial, sans-serif`;
+        drawCtx.textAlign = 'center';
+        drawCtx.textBaseline = 'middle';
+        drawCtx.fillText(String(item.num), item.x, item.y + 1);
+      }
+      drawCtx.restore();
+    }
+  }
+
+  drawCanvas.addEventListener('mousedown', e => {
+    if (e.button !== 0 || currentTool === 'none' || !currentStream) return;
+    const pos = getCanvasPos(e);
+
+    if (currentTool === 'number') {
+      annotations.push({ type: 'number', x: pos.x, y: pos.y, num: nextNumber++, color: currentColor, size: lineWidth });
+      redrawAnnotations();
+      return;
+    }
+
+    isDrawing = true;
+    if (currentTool === 'pen') {
+      currentShape = { type: 'pen', points: [pos], color: currentColor, size: lineWidth };
+    } else if (currentTool === 'arrow') {
+      currentShape = { type: 'arrow', x1: pos.x, y1: pos.y, x2: pos.x, y2: pos.y, color: currentColor, size: lineWidth };
+    }
+  });
+
+  window.addEventListener('mousemove', e => {
+    if (!isDrawing || !currentShape) return;
+    const pos = getCanvasPos(e);
+    if (currentShape.type === 'pen') {
+      currentShape.points.push(pos);
+    } else if (currentShape.type === 'arrow') {
+      currentShape.x2 = pos.x;
+      currentShape.y2 = pos.y;
+    }
+    redrawAnnotations();
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (!isDrawing) return;
+    isDrawing = false;
+    if (currentShape) {
+      if (currentShape.type !== 'arrow' || Math.hypot(currentShape.x2 - currentShape.x1, currentShape.y2 - currentShape.y1) > 5) {
+        annotations.push(currentShape);
+      }
+      currentShape = null;
+      redrawAnnotations();
+    }
+  });
+
+  document.querySelectorAll('.tool-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tool-btn').forEach(b => b.classList.remove('active-tool'));
+      btn.classList.add('active-tool');
+      currentTool = btn.dataset.tool;
+      drawCanvas.classList.toggle('drawing-mode', currentTool !== 'none');
+      stage.classList.toggle('pannable', zoomLevel > 1.0 && currentTool === 'none');
+    });
+  });
+
+  document.querySelectorAll('.color-dot').forEach(dot => {
+    dot.addEventListener('click', () => {
+      document.querySelectorAll('.color-dot').forEach(d => d.classList.remove('active-color'));
+      dot.classList.add('active-color');
+      currentColor = dot.dataset.color;
+    });
+  });
+
+  document.getElementById('selSize').addEventListener('change', e => lineWidth = Number(e.target.value));
+  document.getElementById('btnResetNum').addEventListener('click', () => {
+    nextNumber = 1;
+    setStatus('數字標記已重置，下一個點擊將從「1」開始');
+  });
+
+  function undoAnnotation() {
+    if (annotations.length === 0) return;
+    const removed = annotations.pop();
+    if (removed.type === 'number' && removed.num === nextNumber - 1) nextNumber--;
+    redrawAnnotations();
+  }
+
+  document.getElementById('btnUndo').addEventListener('click', undoAnnotation);
+  document.getElementById('btnClear').addEventListener('click', () => {
+    annotations = []; nextNumber = 1; redrawAnnotations();
+    setStatus('已清除所有標記');
+  });
+  // ==================== 鏡頭、鏡像合成與媒體控制 ====================
+  btnFlipH.addEventListener('click', () => {
+    flipH = !flipH;
+    updateMirrorTransform();
+    setStatus(`水平鏡像：${flipH ? '開啟' : '關閉'}`);
+  });
+
+  btnFlipV.addEventListener('click', () => {
+    flipV = !flipV;
+    updateMirrorTransform();
+    setStatus(`垂直鏡像：${flipV ? '開啟' : '關閉'}`);
+  });
+
+  // 繪製「已套用縮放平移 + 鏡像翻轉 + 標記」的畫面到指定 Canvas
+  function drawComposedFrame(targetCtx, w, h) {
+    targetCtx.save();
+
+    if (zoomLevel > 1.0 && stage.offsetWidth > 0 && stage.offsetHeight > 0) {
+      const ratioX = w / stage.offsetWidth;
+      const ratioY = h / stage.offsetHeight;
+      targetCtx.translate(w / 2 + panX * ratioX, h / 2 + panY * ratioY);
+      targetCtx.scale(zoomLevel, zoomLevel);
+      targetCtx.translate(-w / 2, -h / 2);
+    }
+
+    targetCtx.save();
+    targetCtx.translate(flipH ? w : 0, flipV ? h : 0);
+    targetCtx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
+    targetCtx.drawImage(isFrozen ? freezeCanvas : video, 0, 0, w, h);
+    targetCtx.restore();
+
+    targetCtx.drawImage(drawCanvas, 0, 0, w, h);
+    targetCtx.restore();
+  }
+
+  async function refreshDeviceList(activeDeviceId = null) {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const videoDevices = devices.filter(d => d.kind === 'videoinput');
+      const prevVal = activeDeviceId || selDev.value;
+      selDev.innerHTML = '';
+      if (videoDevices.length === 0) return;
+      videoDevices.forEach((dev, idx) => {
+        const opt = document.createElement('option');
+        opt.value = dev.deviceId;
+        opt.textContent = dev.label || `鏡頭 (${idx})`;
+        selDev.appendChild(opt);
+      });
+      if ([...selDev.options].some(o => o.value === prevVal)) selDev.value = prevVal;
+    } catch (err) { console.error(err); }
+  }
+  async function startPreview(forceDefault = false) {
+    stopPreview();
+    setStatus('開啟鏡頭中...（若上方跳出權限視窗，請選擇 USB 鏡頭並按允許）');
+
+    const deviceId = forceDefault ? '' : selDev.value;
+    const resVal = selRes.value;
+    let videoConstraints = {};
+
+    if (deviceId && selDev.options.length > 1) {
+      videoConstraints.deviceId = { exact: deviceId };
+    }
+    if (resVal === 'max') {
+      videoConstraints.width = { ideal: 3840 };
+      videoConstraints.height = { ideal: 2160 };
+    } else {
+      const [w, h] = resVal.split('x').map(Number);
+      videoConstraints.width = { exact: w };
+      videoConstraints.height = { exact: h };
+    }
+
+    try {
+      currentStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+      video.srcObject = currentStream;
+      await video.play();
+
+      placeholder.style.display = 'none';
+      stage.style.display = 'flex';
+      video.style.display = 'block';
+      freezeCanvas.style.display = 'none';
+      isFrozen = false;
+      btnFreeze.textContent = '凍結畫面';
+      btnFreeze.classList.remove('active-freeze');
+      btnStart.textContent = '停止預覽';
+
+      resetZoom();
+      syncCanvasResolution();
+      updateMirrorTransform();
+
+      const track = currentStream.getVideoTracks()[0];
+      const settings = track.getSettings();
+      await refreshDeviceList(settings.deviceId);
+
+      const actualW = settings.width || video.videoWidth;
+      const actualH = settings.height || video.videoHeight;
+      const fps = settings.frameRate ? settings.frameRate.toFixed(1) : '--';
+
+      statusSize.textContent = `${actualW} x ${actualH}`;
+      statusFps.textContent = `${fps} fps`;
+      setStatus(`預覽中｜${track.label}｜${actualW}x${actualH}`);
+
+      startFpsMonitor();
+    } catch (err) {
+      setStatus(err.name === 'OverconstrainedError' ? `此鏡頭不支援 (${resVal})，請改選「自動最高解析度」` : `無法開啟鏡頭：${err.message}`);
+      stopPreview();
+    }
+  }
+
+  function stopPreview() {
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') stopRecording();
+    if (fpsTimer) { cancelAnimationFrame(fpsTimer); fpsTimer = null; }
+    if (currentStream) {
+      currentStream.getTracks().forEach(track => track.stop());
+      currentStream = null;
+    }
+    video.srcObject = null;
+    stage.style.display = 'none';
+    placeholder.style.display = 'block';
+    btnStart.textContent = '開始預覽';
+    statusSize.textContent = '-- x --';
+    statusFps.textContent = '-- fps';
+    resetZoom();
+  }
+
+  function startFpsMonitor() {
+    if (!('requestVideoFrameCallback' in HTMLVideoElement.prototype)) return;
+    let frames = 0, lastTime = performance.now();
+    function tick(now) {
+      if (!currentStream) return;
+      frames++;
+      if (now - lastTime >= 1000) {
+        statusFps.textContent = `${(frames * 1000 / (now - lastTime)).toFixed(1)} fps`;
+        frames = 0; lastTime = now;
+      }
+      video.requestVideoFrameCallback(tick);
+    }
+    video.requestVideoFrameCallback(tick);
+  }
+
+  function toggleFreeze() {
+    if (!currentStream) return;
+    isFrozen = !isFrozen;
+    if (isFrozen) {
+      freezeCanvas.width = video.videoWidth;
+      freezeCanvas.height = video.videoHeight;
+      freezeCanvas.getContext('2d').drawImage(video, 0, 0);
+      video.style.display = 'none';
+      freezeCanvas.style.display = 'block';
+      btnFreeze.textContent = '解除凍結';
+      btnFreeze.classList.add('active-freeze');
+      setStatus('畫面已凍結（可放大細節、標記重點並拍照存檔）');
+    } else {
+      freezeCanvas.style.display = 'none';
+      video.style.display = 'block';
+      btnFreeze.textContent = '凍結畫面';
+      btnFreeze.classList.remove('active-freeze');
+      setStatus('恢復即時畫面');
+    }
+  }
+  function takeSnapshot() {
+    if (!currentStream) { setStatus('尚無畫面，無法拍照'); return; }
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    drawComposedFrame(canvas.getContext('2d'), canvas.width, canvas.height);
+
+    canvas.toBlob(blob => {
+      const filename = `IMG_${getStamp()}.png`;
+      downloadBlob(blob, filename);
+      setStatus(`已存圖（含縮放、鏡像與標記）：${filename}`);
+      triggerFlash();
+    }, 'image/png');
+  }
+
+  function triggerFlash() {
+    flash.style.opacity = '0.8';
+    setTimeout(() => { flash.style.opacity = '0'; }, 90);
+  }
+
+  function toggleRecording() {
+    if (!currentStream) { setStatus('請先開始預覽'); return; }
+    (mediaRecorder && mediaRecorder.state === 'recording') ? stopRecording() : startRecording();
+  }
+
+  function startRecording() {
+    recordedChunks = [];
+    const recCanvas = document.createElement('canvas');
+    recCanvas.width = video.videoWidth;
+    recCanvas.height = video.videoHeight;
+    const recCtx = recCanvas.getContext('2d');
+
+    function renderRecLoop() {
+      if (!mediaRecorder || mediaRecorder.state !== 'recording') return;
+      drawComposedFrame(recCtx, recCanvas.width, recCanvas.height);
+      recAnimId = requestAnimationFrame(renderRecLoop);
+    }
+
+    const recStream = recCanvas.captureStream(30);
+    const mimeTypes = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm'];
+    let selectedMime = mimeTypes.find(type => MediaRecorder.isTypeSupported(type)) || '';
+    const ext = selectedMime.includes('mp4') ? 'mp4' : 'webm';
+
+    try {
+      mediaRecorder = selectedMime ? new MediaRecorder(recStream, { mimeType: selectedMime }) : new MediaRecorder(recStream);
+    } catch (e) { setStatus(`錄影啟動失敗：${e.message}`); return; }
+
+    mediaRecorder.ondataavailable = e => { if (e.data && e.data.size > 0) recordedChunks.push(e.data); };
+    mediaRecorder.onstop = () => {
+      if (recAnimId) { cancelAnimationFrame(recAnimId); recAnimId = null; }
+      const blob = new Blob(recordedChunks, { type: selectedMime || 'video/webm' });
+      const filename = `VID_${getStamp()}.${ext}`;
+      downloadBlob(blob, filename);
+      setStatus(`已存錄影（含縮放、鏡像與標記）：${filename}`);
+      btnRec.textContent = '開始錄影';
+      btnRec.classList.remove('active-rec');
+    };
+
+    mediaRecorder.start(1000);
+    renderRecLoop();
+    btnRec.textContent = '停止錄影';
+    btnRec.classList.add('active-rec');
+    setStatus(`錄影中... (${ext.toUpperCase()})`);
+  }
+
+  function stopRecording() {
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+  }
+
+  function downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function toggleFullScreen() {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen().catch(err => setStatus(`全螢幕失敗：${err.message}`));
+    } else {
+      document.exitFullscreen();
+    }
+  }
+
+  btnDetect.addEventListener('click', () => startPreview(true));
+  btnStart.addEventListener('click', () => currentStream ? stopPreview() : startPreview(false));
+  btnFreeze.addEventListener('click', toggleFreeze);
+  btnSnap.addEventListener('click', takeSnapshot);
+  btnRec.addEventListener('click', toggleRecording);
+  btnFull.addEventListener('click', toggleFullScreen);
+
+  selDev.addEventListener('change', () => { if (currentStream) startPreview(false); });
+  selRes.addEventListener('change', () => { if (currentStream) startPreview(false); });
+
+  window.addEventListener('resize', updateStageTransform);
+
+  document.addEventListener('keydown', e => {
+    if (['SELECT', 'INPUT'].includes(document.activeElement.tagName)) return;
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); undoAnnotation(); return; }
+    if (e.code === 'Space') { e.preventDefault(); takeSnapshot(); }
+    else if (e.key === 's' || e.key === 'S') { toggleRecording(); }
+    else if (e.key === 'p' || e.key === 'P') { toggleFreeze(); }
+    else if (e.key === 'f' || e.key === 'F') { toggleFullScreen(); }
+    else if (e.key === '=' || e.key === '+') { e.preventDefault(); setZoom(zoomLevel + (zoomLevel >= 3.0 ? 1.0 : 0.5)); }
+    else if (e.key === '-' || e.key === '_') { e.preventDefault(); setZoom(zoomLevel - (zoomLevel > 3.0 ? 1.0 : 0.5)); }
+    else if (e.key === '0') { e.preventDefault(); resetZoom(); }
+  });
+
+  refreshDeviceList();
+</script>
+</body>
+</html>
